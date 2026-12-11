@@ -4,7 +4,12 @@ import { Chess } from "chess.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import stockfishFactory from "stockfish";
+import { createRequire } from "node:module";
+import { spawn } from "node:child_process";
+
+const require = createRequire(import.meta.url);
+const stockfishPackage = require("stockfish");
+const STOCKFISH_ENGINE_PATH = stockfishPackage.findEngine("lite-single");
 
 const PORT = process.env.PORT || 3000;
 const STOCKFISH_DEPTH = 10;
@@ -17,6 +22,8 @@ let mode = "player"; // player | spectator | clash
 let lastMove = null;
 let engineThinking = false;
 let engineTurnPromise = null;
+let activeStockfishProcess = null;
+let stockfishGeneration = 0;
 
 const CLAUDE_COLOR = "b";
 
@@ -111,47 +118,114 @@ function applyLegalMove(move) {
 
 function stockfishBestMove(fen) {
   return new Promise((resolve, reject) => {
-    let engine;
-    let timer;
+    let child;
     let settled = false;
+    let lineBuffer = "";
+    let stderrBuffer = "";
     let searchStarted = false;
+    let timeout;
 
     const finish = (error, move) => {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
-      try { engine?.terminate(); } catch {}
-      if (error) reject(error);
-      else resolve(move);
+      if (timeout) clearTimeout(timeout);
+      if (activeStockfishProcess === child) activeStockfishProcess = null;
+
+      if (error) {
+        try { child?.kill(); } catch {}
+        reject(error);
+      } else {
+        try { child?.kill(); } catch {}
+        resolve(move);
+      }
     };
 
     try {
-      engine = stockfishFactory("lite-single", (line) => {
-        const output = String(line).trim();
+      // Run the UCI engine as a child process on this Node.js server.
+      // Stockfish resolves its matching WASM file beside the engine script.
+      child = spawn(process.execPath, [STOCKFISH_ENGINE_PATH], {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      activeStockfishProcess = child;
 
-        if (output === "uciok") {
-          engine.processCommand("isready");
-          return;
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => {
+        lineBuffer += chunk;
+        const lines = lineBuffer.split(/\r?\n/);
+        lineBuffer = lines.pop() || "";
+
+        for (const rawLine of lines) {
+          const output = rawLine.trim();
+          if (!output || settled) continue;
+
+          if (output === "uciok") {
+            child.stdin.write("isready\n");
+            continue;
+          }
+
+          if (output === "readyok" && !searchStarted) {
+            searchStarted = true;
+            child.stdin.write(`position fen ${fen}\n`);
+            child.stdin.write(`go depth ${STOCKFISH_DEPTH}\n`);
+            continue;
+          }
+
+          const match = output.match(/^bestmove\s+(\S+)/);
+          if (match) {
+            finish(null, match[1]);
+            return;
+          }
         }
-
-        if (output === "readyok" && !searchStarted) {
-          searchStarted = true;
-          engine.processCommand("ucinewgame");
-          engine.processCommand(`position fen ${fen}`);
-          engine.processCommand(`go depth ${STOCKFISH_DEPTH}`);
-          return;
-        }
-
-        const match = output.match(/^bestmove\s+(\S+)/);
-        if (match) finish(null, match[1]);
       });
 
-      timer = setTimeout(() => finish(new Error("Stockfish search timed out.")), 15000);
-      engine.processCommand("uci");
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk) => {
+        stderrBuffer = (stderrBuffer + chunk).slice(-3000);
+      });
+
+      child.once("error", (error) => {
+        finish(new Error(`Could not start the Stockfish process: ${error.message}`));
+      });
+
+      child.once("exit", (code, signal) => {
+        if (!settled) {
+          const details = stderrBuffer.trim();
+          finish(new Error(
+            `Stockfish exited before returning a move (code=${code}, signal=${signal || "none"}).${details ? ` Engine output: ${details}` : ""}`
+          ));
+        }
+      });
+
+      child.stdin.on("error", (error) => {
+        finish(new Error(`Stockfish input pipe failed: ${error.message}`));
+      });
+
+      timeout = setTimeout(() => {
+        const details = stderrBuffer.trim();
+        finish(new Error(
+          `Stockfish did not return a move within 25 seconds.${details ? ` Engine output: ${details}` : ""}`
+        ));
+      }, 25000);
+
+      child.stdin.write("uci\n");
     } catch (error) {
       finish(error);
     }
   });
+}
+
+function cancelStockfishTurn() {
+  // Invalidate the old result before killing its process, preventing stale
+  // engine output from being applied after a new game or mode switch.
+  stockfishGeneration += 1;
+  const child = activeStockfishProcess;
+  activeStockfishProcess = null;
+  engineThinking = false;
+  engineTurnPromise = null;
+  if (child && child.exitCode === null) {
+    try { child.kill(); } catch {}
+  }
 }
 
 async function playStockfishTurn() {
@@ -162,16 +236,22 @@ async function playStockfishTurn() {
 
   const positionFen = game.fen();
   const positionMode = mode;
+  const generation = stockfishGeneration;
   engineThinking = true;
 
-  engineTurnPromise = (async () => {
+  const task = (async () => {
     const uci = await stockfishBestMove(positionFen);
-    if (game.fen() !== positionFen || mode !== positionMode || game.turn() !== engineColor) {
-      throw new Error("The game changed while Stockfish was calculating.");
+    if (generation !== stockfishGeneration ||
+        game.fen() !== positionFen ||
+        mode !== positionMode ||
+        game.turn() !== engineColor) {
+      throw new Error("The Stockfish turn was cancelled because the game changed.");
     }
 
     const match = String(uci).match(/^([a-h][1-8])([a-h][1-8])([qrbn])?$/i);
-    if (!match) throw new Error(`Stockfish returned an invalid UCI move: ${uci}`);
+    if (!match || match[1].toLowerCase() === "0000") {
+      throw new Error(`Stockfish returned an invalid UCI move: ${uci}`);
+    }
 
     const from = match[1].toLowerCase();
     const to = match[2].toLowerCase();
@@ -181,18 +261,24 @@ async function playStockfishTurn() {
       move.to === to &&
       (move.promotion || "") === promotion
     );
-    if (!candidate) throw new Error(`Stockfish returned a move that is illegal in the current position: ${uci}`);
+    if (!candidate) {
+      throw new Error(`Stockfish returned a move that is illegal in the current position: ${uci}`);
+    }
 
     const move = applyLegalMove(candidate);
     record(move);
     return move;
   })();
 
+  engineTurnPromise = task;
   try {
-    return await engineTurnPromise;
+    return await task;
   } finally {
-    engineThinking = false;
-    engineTurnPromise = null;
+    if (generation === stockfishGeneration) {
+      engineThinking = false;
+      engineTurnPromise = null;
+      activeStockfishProcess = null;
+    }
   }
 }
 
@@ -407,7 +493,8 @@ app.post("/api/move", async (req, res) => {
 });
 
 app.post("/api/new", async (_req, res) => {
-  if (engineThinking) return res.status(409).json({ error: "Stockfish is thinking", ...snapshot() });
+  // New Game always works: cancel any search before resetting the position.
+  cancelStockfishTurn();
   newGame();
   if (mode === "clash") {
     try {
@@ -421,7 +508,8 @@ app.post("/api/new", async (_req, res) => {
 });
 
 app.post("/api/mode", async (req, res) => {
-  if (engineThinking) return res.status(409).json({ error: "Stockfish is thinking", ...snapshot() });
+  // A mode switch invalidates a search started under the previous mode.
+  cancelStockfishTurn();
   const next = req.body?.mode;
   if (next !== "player" && next !== "spectator" && next !== "clash") {
     return res.status(400).json({ error: "mode must be 'player', 'spectator', or 'clash'." });
