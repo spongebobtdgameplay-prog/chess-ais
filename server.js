@@ -25,6 +25,10 @@ let engineTurnPromise = null;
 let activeStockfishProcess = null;
 let stockfishGeneration = 0;
 
+const MAX_CHAT_MESSAGES = 250;
+const chatMessages = [];
+let nextChatMessageId = 1;
+
 const CLAUDE_COLOR = "b";
 
 function stockfishColorForMode(currentMode = mode) {
@@ -287,6 +291,25 @@ function newGame() {
   lastMove = null;
 }
 
+function addChatMessage(message, kind = "roast") {
+  const clean = typeof message === "string" ? message.trim() : "";
+  if (!clean || clean.length > 1000) {
+    throw new Error("Messages must contain 1 to 1000 characters.");
+  }
+
+  const entry = {
+    id: nextChatMessageId++,
+    author: "ChatGPT",
+    kind: kind === "commentary" ? "commentary" : "roast",
+    message: clean,
+    createdAt: new Date().toISOString(),
+  };
+
+  chatMessages.push(entry);
+  if (chatMessages.length > MAX_CHAT_MESSAGES) chatMessages.shift();
+  return entry;
+}
+
 // ---------------------------------------------------------------------------
 // MCP server (built per request; the transport is stateless)
 // ---------------------------------------------------------------------------
@@ -335,6 +358,26 @@ function buildMcpServer() {
     "Get the full game so far as PGN.",
     {},
     async () => text(game.pgn() || "(no moves yet)")
+  );
+
+  server.tool(
+    "post_message",
+    "Post a ChatGPT message to the chess site's Roast Room page. Use style='roast' for playful chess roasts or style='commentary' for match commentary. This only publishes a message; it never changes the chess position.",
+    {
+      message: z.string().min(1).max(1000).describe("The ChatGPT message to publish (1–1000 characters)."),
+      style: z.enum(["roast", "commentary"]).optional().describe("Choose roast or commentary; defaults to roast."),
+    },
+    async ({ message, style }) => {
+      const clean = typeof message === "string" ? message.trim() : "";
+      if (!clean) return text("The message cannot be empty.", true);
+
+      try {
+        const entry = addChatMessage(clean, style || "roast");
+        return text(`Posted ChatGPT message #${entry.id} to the Roast Room.`);
+      } catch (error) {
+        return text(error.message, true);
+      }
+    }
   );
 
   // Claude can move only in Player and Clash modes. Spectator mode stays read-only.
@@ -439,6 +482,10 @@ app.delete("/mcp", methodNotAllowed);
 
 // --- REST API for the board page ---
 app.get("/api/state", (_req, res) => res.json(snapshot()));
+app.get("/api/messages", (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.json({ messages: chatMessages, count: chatMessages.length });
+});
 
 app.post("/api/move", async (req, res) => {
   const { from, to, promotion } = req.body || {};
