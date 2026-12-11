@@ -1,0 +1,25 @@
+name: Stockfish UCI smoke test
+
+on:
+  push:
+    branches:
+      - stockfish-smoke-verification
+
+permissions:
+  contents: read
+
+jobs:
+  stockfish-uci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Get a legal UCI best move from Stockfish
+        run: node scripts/stockfish-smoke.js
