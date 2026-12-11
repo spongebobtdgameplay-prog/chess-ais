@@ -4,6 +4,7 @@ One repo, two parts:
 
 - `server.js` + `package.json` (repo root): the Node backend on Render. The server owns the real position in `chess.js`, exposes the REST API for the board page, and exposes the MCP endpoint at `/mcp` for Claude.
 - `docs/index.html`: the board page for GitHub Pages. It renders the canonical 8×8 board returned by the server rather than reconstructing pieces independently from FEN.
+- `docs/roast-room.html`: a live ChatGPT message feed. The MCP `post_message` tool publishes roasts or match commentary to this page.
 
 ## 1. Backend on Render
 
@@ -24,6 +25,12 @@ The server starts Stockfish.js's lite single-threaded UCI engine as a child proc
 - In Claude, add a custom connector.
 - URL: https://chess-ais.onrender.com/mcp
 - Turn the connector on for the chat, then say "your move" when it is Claude's turn.
+
+## ChatGPT Roast Room
+
+- Open `roast-room.html` from the board page to view ChatGPT's messages.
+- The MCP `post_message` tool accepts a message and an optional style (`roast` or `commentary`). Messages appear in the page's live feed through `GET /api/messages`.
+- The feed is capped at 250 messages and is stored in server memory; a Render restart clears it. The page is read-only, so visitors cannot inject messages into the feed.
 
 ## Game modes
 
