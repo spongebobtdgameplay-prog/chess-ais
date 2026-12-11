@@ -306,7 +306,7 @@ function buildMcpServer() {
     );
   }
 
-  return server;  return server;
+  return server;
 }
 
 // ---------------------------------------------------------------------------
