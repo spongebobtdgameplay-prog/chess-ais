@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chess with Claude</title>
+<style>
+  :root {
+    --page: #1b2027;
+    --panel: #232a33;
+    --line: #34404c;
+    --ink: #e8e4d8;
+    --muted: #9aa5b1;
+    --light-sq: #e4dcc6;
+    --dark-sq: #5c7388;
+    --last: #d9a441;
+    --select: #7fc4a0;
+    --check: #d5604f;
+    --white-piece: #fbf8ef;
+    --black-piece: #14181d;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: var(--page);
+    color: var(--ink);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    min-height: 100vh;
+    padding: 20px 14px 40px;
+  }
+  h1 {
+    font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    font-weight: 600;
+    font-size: 1.6rem;
+    margin: 0 0 14px;
+    letter-spacing: 0.01em;
+  }
+  .layout {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 22px;
+    max-width: 960px;
+    margin: 0 auto;
+    align-items: flex-start;
+  }
+  .board-wrap { flex: 1 1 420px; max-width: 560px; }
+  .board {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    aspect-ratio: 1;
+    border: 3px solid #0f1318;
+    border-radius: 4px;
+    overflow: hidden;
+    user-select: none;
+  }
+  .sq {
+    position: relative;
+    border: 0;
+    padding: 0;
+    margin: 0;
+    font: inherit;
+    cursor: default;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    container-type: size;
+  }
+  .sq.light { background: var(--light-sq); }
+  .sq.dark { background: var(--dark-sq); }
+  .sq.last::before { content: ""; position: absolute; inset: 0; background: var(--last); opacity: .45; }
+  .sq.sel { box-shadow: inset 0 0 0 4px var(--select); }
+  .sq.incheck { box-shadow: inset 0 0 0 4px var(--check); }
+  .sq.movable { cursor: pointer; }
+  .sq:focus-visible { outline: 3px solid #fff; outline-offset: -3px; z-index: 2; }
+  .sq .dot {
+    position: absolute;
+    width: 26%; height: 26%;
+    border-radius: 50%;
+    background: rgba(20, 24, 29, .38);
+    pointer-events: none;
+  }
+  .sq .ring {
+    position: absolute; inset: 6%;
+    border-radius: 50%;
+    border: 4px solid rgba(20, 24, 29, .38);
+    pointer-events: none;
+  }
+  .piece {
+    position: relative;
+    font-size: 78cqmin;
+    line-height: 1;
+    font-family: "Segoe UI Symbol", "Noto Sans Symbols 2", "Apple Symbols", "DejaVu Sans", sans-serif;
+  }
+  .piece.w { color: var(--white-piece); text-shadow: 0 0 2px #000, 0 0 2px #000, 0 1px 1px #000; }
+  .piece.b { color: var(--black-piece); text-shadow: 0 0 1px rgba(255,255,255,.35); }
+  .coord { position: absolute; font-size: 11px; font-weight: 600; opacity: .7; pointer-events: none; }
+  .coord.f { right: 3px; bottom: 2px; }
+  .coord.r { left: 3px; top: 2px; }
+  .light .coord { color: var(--dark-sq); }
+  .dark .coord { color: var(--light-sq); }
+
+  .side { flex: 1 1 260px; min-width: 240px; display: flex; flex-direction: column; gap: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; }
+  #status { font-size: 1.05rem; font-weight: 600; margin: 0 0 4px; }
+  #sub { margin: 0; color: var(--muted); font-size: .9rem; line-height: 1.4; }
+  #status.over { color: var(--last); }
+  #status.err { color: var(--check); }
+  label { display: block; font-size: .85rem; color: var(--muted); margin-bottom: 6px; }
+  select, button.act {
+    width: 100%;
+    background: #121820;
+    color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 9px 10px;
+    font: inherit;
+    cursor: pointer;
+  }
+  button.act { margin-top: 10px; font-weight: 600; }
+  button.act:hover, select:hover { border-color: var(--muted); }
+  select:focus-visible, button.act:focus-visible { outline: 2px solid var(--select); outline-offset: 2px; }
+  #moves { margin: 0; padding: 0; list-style: none; max-height: 220px; overflow-y: auto; font-variant-numeric: tabular-nums; font-size: .92rem; }
+  #moves li { display: grid; grid-template-columns: 2.2em 1fr 1fr; padding: 3px 0; border-bottom: 1px solid var(--line); }
+  #moves li:last-child { border-bottom: 0; }
+  #moves .n { color: var(--muted); }
+  .empty { color: var(--muted); font-size: .9rem; margin: 0; }
+  @media (prefers-reduced-motion: no-preference) {
+    .sq.last::before { transition: opacity .2s; }
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+  <div class="board-wrap">
+    <h1>Chess with Claude</h1>
+    <div class="board" id="board" role="grid" aria-label="Chess board"></div>
+  </div>
+
+  <div class="side">
+    <div class="card">
+      <p id="status">Connecting…</p>
+      <p id="sub"></p>
+    </div>
+
+    <div class="card">
+      <label for="mode">Claude's role</label>
+      <select id="mode">
+        <option value="player">Player: Claude plays Black</option>
+        <option value="spectator">Spectator: Claude only watches</option>
+      </select>
+      <button class="act" id="newgame">New game</button>
+    </div>
+
+    <div class="card">
+      <label>Moves</label>
+      <ol id="moves"></ol>
+      <p class="empty" id="nomoves">No moves yet. You play White.</p>
+    </div>
+  </div>
+</div>
+
+<script>
+// Your Render backend. Change this if the URL ever changes.
+const API = "https://chess-ais.onrender.com";
+
+const GLYPH = { k: "\u265A", q: "\u265B", r: "\u265C", b: "\u265D", n: "\u265E", p: "\u265F" };
+const FILES = "abcdefgh";
+
+const el = {
+  board: document.getElementById("board"),
+  status: document.getElementById("status"),
+  sub: document.getElementById("sub"),
+  mode: document.getElementById("mode"),
+  moves: document.getElementById("moves"),
+  nomoves: document.getElementById("nomoves"),
+  newgame: document.getElementById("newgame"),
+};
+
+let state = null;
+let selected = null;
+let busy = false;
+let lastKey = "";
+
+function parseFen(fen) {
+  const grid = {};
+  const rows = fen.split(" ")[0].split("/");
+  rows.forEach((row, i) => {
+    let f = 0;
+    for (const ch of row) {
+      if (/\d/.test(ch)) { f += Number(ch); continue; }
+      const color = ch === ch.toUpperCase() ? "w" : "b";
+      grid[FILES[f] + (8 - i)] = { type: ch.toLowerCase(), color };
+      f++;
+    }
+  });
+  return grid;
+}
+
+function humanColors() {
+  if (!state) return [];
+  if (state.gameOver) return [];
+  if (state.mode === "player") return state.turn === "w" ? ["w"] : [];
+  return [state.turn];
+}
+
+function targetsFrom(sq) {
+  if (!state) return [];
+  return state.legalMoves.filter((m) => m.from === sq).map((m) => m.to);
+}
+
+function render() {
+  if (!state) return;
+  const grid = parseFen(state.fen);
+  const canMove = humanColors();
+  const targets = selected ? targetsFrom(selected) : [];
+  let kingSq = null;
+  if (state.check) {
+    for (const [sq, p] of Object.entries(grid)) {
+      if (p.type === "k" && p.color === state.turn) kingSq = sq;
+    }
+  }
+
+  el.board.innerHTML = "";
+  for (let r = 8; r >= 1; r--) {
+    for (let f = 0; f < 8; f++) {
+      const sq = FILES[f] + r;
+      const piece = grid[sq];
+      const dark = (f + r) % 2 === 1; // a1 is dark
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "sq " + (dark ? "dark" : "light");
+      b.dataset.sq = sq;
+      b.setAttribute("aria-label", sq + (piece ? " " + (piece.color === "w" ? "white " : "black ") + piece.type : " empty"));
+      if (state.lastMove && (state.lastMove.from === sq || state.lastMove.to === sq)) b.classList.add("last");
+      if (selected === sq) b.classList.add("sel");
+      if (kingSq === sq) b.classList.add("incheck");
+      if (piece && canMove.includes(piece.color)) b.classList.add("movable");
+      if (targets.includes(sq)) b.classList.add("movable");
+
+      if (f === 0) { const c = document.createElement("span"); c.className = "coord r"; c.textContent = r; b.appendChild(c); }
+      if (r === 1) { const c = document.createElement("span"); c.className = "coord f"; c.textContent = FILES[f]; b.appendChild(c); }
+
+      if (targets.includes(sq)) {
+        const m = document.createElement("span");
+        m.className = piece ? "ring" : "dot";
+        b.appendChild(m);
+      }
+      if (piece) {
+        const p = document.createElement("span");
+        p.className = "piece " + piece.color;
+        p.textContent = GLYPH[piece.type] + "\uFE0E";
+        b.appendChild(p);
+      }
+      b.addEventListener("click", () => onSquare(sq));
+      el.board.appendChild(b);
+    }
+  }
+
+  // status text
+  el.status.className = "";
+  if (state.gameOver) {
+    el.status.textContent = state.result || "Game over";
+    el.status.className = "over";
+    el.sub.textContent = "Press New game to play again.";
+  } else if (state.mode === "player") {
+    if (state.turn === "w") {
+      el.status.textContent = state.check ? "Your move. You are in check." : "Your move.";
+      el.sub.textContent = "You play White. Click a piece, then a highlighted square.";
+    } else {
+      el.status.textContent = "Claude's turn.";
+      el.sub.textContent = "Tell Claude \u201Cyour move\u201D in the chat. This board updates by itself once Claude plays.";
+    }
+  } else {
+    el.status.textContent = (state.turn === "w" ? "White" : "Black") + " to move" + (state.check ? " (in check)." : ".");
+    el.sub.textContent = "Spectator mode: ask Claude about the position in the chat. Claude cannot move pieces.";
+  }
+
+  el.mode.value = state.mode;
+
+  // move list
+  const h = state.history;
+  el.moves.innerHTML = "";
+  for (let i = 0; i < h.length; i += 2) {
+    const li = document.createElement("li");
+    li.innerHTML = '<span class="n">' + (i / 2 + 1) + '.</span><span></span><span></span>';
+    li.children[1].textContent = h[i];
+    li.children[2].textContent = h[i + 1] || "";
+    el.moves.appendChild(li);
+  }
+  el.nomoves.style.display = h.length ? "none" : "block";
+  el.moves.scrollTop = el.moves.scrollHeight;
+}
+
+async function api(path, opts) {
+  const res = await fetch(API + path, {
+    headers: { "Content-Type": "application/json" },
+    ...opts,
+  });
+  const data = await res.json();
+  return { ok: res.ok, data };
+}
+
+function setState(next) {
+  state = next;
+  lastKey = next.fen + "|" + next.mode;
+  render();
+}
+
+async function onSquare(sq) {
+  if (!state || busy) return;
+  const grid = parseFen(state.fen);
+  const piece = grid[sq];
+  const canMove = humanColors();
+
+  if (selected && targetsFrom(selected).includes(sq)) {
+    const mv = state.legalMoves.find((m) => m.from === selected && m.to === sq);
+    busy = true;
+    try {
+      const { ok, data } = await api("/api/move", {
+        method: "POST",
+        body: JSON.stringify({ from: selected, to: sq, promotion: mv && mv.promotion ? "q" : undefined }),
+      });
+      selected = null;
+      if (data && data.fen) setState(data);
+      if (!ok) flashError(data.error || "Move rejected");
+    } catch {
+      flashError("Could not reach the server.");
+    }
+    busy = false;
+    return;
+  }
+
+  if (piece && canMove.includes(piece.color)) {
+    selected = selected === sq ? null : sq;
+  } else {
+    selected = null;
+  }
+  render();
+}
+
+function flashError(msg) {
+  el.status.textContent = msg;
+  el.status.className = "err";
+  setTimeout(render, 1800);
+}
+
+async function poll() {
+  if (busy) return;
+  try {
+    const { data } = await api("/api/state");
+    const key = data.fen + "|" + data.mode;
+    if (key !== lastKey || !state) {
+      if (selected && data.fen !== (state && state.fen)) selected = null;
+      setState(data);
+    }
+  } catch {
+    if (!state) {
+      el.status.textContent = "Waking the server\u2026";
+      el.sub.textContent = "The free Render server sleeps when idle and can take up to a minute to start.";
+    }
+  }
+}
+
+el.mode.addEventListener("change", async () => {
+  try {
+    const { data } = await api("/api/mode", { method: "POST", body: JSON.stringify({ mode: el.mode.value }) });
+    selected = null;
+    setState(data);
+  } catch { flashError("Could not reach the server."); }
+});
+
+el.newgame.addEventListener("click", async () => {
+  try {
+    const { data } = await api("/api/new", { method: "POST", body: "{}" });
+    selected = null;
+    setState(data);
+  } catch { flashError("Could not reach the server."); }
+});
+
+poll();
+setInterval(poll, 2000);
+</script>
+</body>
+</html>
