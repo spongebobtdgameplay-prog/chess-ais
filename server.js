@@ -4,19 +4,33 @@ import { Chess } from "chess.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
+import stockfishFactory from "stockfish";
 
 const PORT = process.env.PORT || 3000;
-const MAX_STRIKES = 3; // illegal moves in a row before the server plays for Claude
+const STOCKFISH_DEPTH = 10;
 
 // ---------------------------------------------------------------------------
 // Game state (one shared game, kept in memory; resets if Render restarts)
 // ---------------------------------------------------------------------------
 let game = new Chess();
-let mode = "player"; // "player" = Claude plays black, "spectator" = Claude is read-only
-let strikes = 0;
+let mode = "player"; // player | spectator | clash
 let lastMove = null;
+let engineThinking = false;
+let engineTurnPromise = null;
 
 const CLAUDE_COLOR = "b";
+
+function stockfishColorForMode(currentMode = mode) {
+  if (currentMode === "spectator") return "b";
+  if (currentMode === "clash") return "w";
+  return null;
+}
+
+function sideName(color) {
+  if (mode === "clash") return color === "w" ? "Stockfish" : "Claude";
+  if (mode === "spectator") return color === "w" ? "You" : "Stockfish";
+  return color === "w" ? "You" : "Claude";
+}
 
 function status() {
   if (game.isCheckmate()) {
@@ -29,15 +43,30 @@ function status() {
   return null;
 }
 
+function canonicalBoard() {
+  const kings = { w: 0, b: 0 };
+  const board = game.board().map((row) => row.map((piece) => {
+    if (!piece) return null;
+    if (piece.type === "k") kings[piece.color] += 1;
+    return { type: piece.type, color: piece.color };
+  }));
+
+  if (kings.w !== 1 || kings.b !== 1) {
+    throw new Error(`Invalid server board: expected one king per colour, found White=${kings.w}, Black=${kings.b}.`);
+  }
+  return board;
+}
+
 function snapshot() {
   return {
     fen: game.fen(),
+    board: canonicalBoard(),
     turn: game.turn(),
     check: game.inCheck(),
     gameOver: game.isGameOver(),
     result: status(),
     mode,
-    strikes,
+    engineThinking,
     lastMove,
     history: game.history(),
     pgn: game.pgn(),
@@ -54,9 +83,121 @@ function record(move) {
   lastMove = { from: move.from, to: move.to, san: move.san, color: move.color };
 }
 
+function findLegalMove(input) {
+  if (typeof input !== "string" || !input.trim()) return null;
+  const raw = input.trim();
+  const uci = raw.match(/^([a-h][1-8])([a-h][1-8])([qrbn])?$/i);
+  const legal = game.moves({ verbose: true });
+
+  if (uci) {
+    const from = uci[1].toLowerCase();
+    const to = uci[2].toLowerCase();
+    const promotion = (uci[3] || "").toLowerCase();
+    return legal.find((m) =>
+      m.from === from &&
+      m.to === to &&
+      (m.promotion || "") === promotion
+    ) || null;
+  }
+
+  return legal.find((m) => m.san === raw) || null;
+}
+
+function applyLegalMove(move) {
+  const payload = { from: move.from, to: move.to };
+  if (move.promotion) payload.promotion = move.promotion;
+  return game.move(payload);
+}
+
+function stockfishBestMove(fen) {
+  return new Promise((resolve, reject) => {
+    let engine;
+    let timer;
+    let settled = false;
+    let searchStarted = false;
+
+    const finish = (error, move) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try { engine?.terminate(); } catch {}
+      if (error) reject(error);
+      else resolve(move);
+    };
+
+    try {
+      engine = stockfishFactory("lite-single", (line) => {
+        const output = String(line).trim();
+
+        if (output === "uciok") {
+          engine.processCommand("isready");
+          return;
+        }
+
+        if (output === "readyok" && !searchStarted) {
+          searchStarted = true;
+          engine.processCommand("ucinewgame");
+          engine.processCommand(`position fen ${fen}`);
+          engine.processCommand(`go depth ${STOCKFISH_DEPTH}`);
+          return;
+        }
+
+        const match = output.match(/^bestmove\s+(\S+)/);
+        if (match) finish(null, match[1]);
+      });
+
+      timer = setTimeout(() => finish(new Error("Stockfish search timed out.")), 15000);
+      engine.processCommand("uci");
+    } catch (error) {
+      finish(error);
+    }
+  });
+}
+
+async function playStockfishTurn() {
+  if (engineTurnPromise) return engineTurnPromise;
+
+  const engineColor = stockfishColorForMode();
+  if (!engineColor || game.turn() !== engineColor || game.isGameOver()) return null;
+
+  const positionFen = game.fen();
+  const positionMode = mode;
+  engineThinking = true;
+
+  engineTurnPromise = (async () => {
+    const uci = await stockfishBestMove(positionFen);
+    if (game.fen() !== positionFen || mode !== positionMode || game.turn() !== engineColor) {
+      throw new Error("The game changed while Stockfish was calculating.");
+    }
+
+    const match = String(uci).match(/^([a-h][1-8])([a-h][1-8])([qrbn])?$/i);
+    if (!match) throw new Error(`Stockfish returned an invalid UCI move: ${uci}`);
+
+    const from = match[1].toLowerCase();
+    const to = match[2].toLowerCase();
+    const promotion = (match[3] || "").toLowerCase();
+    const candidate = game.moves({ verbose: true }).find((move) =>
+      move.from === from &&
+      move.to === to &&
+      (move.promotion || "") === promotion
+    );
+    if (!candidate) throw new Error(`Stockfish returned a move that is illegal in the current position: ${uci}`);
+
+    const move = applyLegalMove(candidate);
+    record(move);
+    return move;
+  })();
+
+  try {
+    return await engineTurnPromise;
+  } finally {
+    engineThinking = false;
+    engineTurnPromise = null;
+  }
+}
+
 function newGame() {
   game = new Chess();
-  strikes = 0;
   lastMove = null;
 }
 
@@ -74,7 +215,7 @@ function describeBoard() {
     game.ascii(),
     "",
     `FEN: ${s.fen}`,
-    `Side to move: ${s.turn === "w" ? "White (the human)" : "Black (Claude)"}`,
+    `Side to move: ${sideName(s.turn)}`,
     `Mode: ${mode}`,
     `Moves so far: ${s.history.length ? s.history.join(" ") : "(none)"}`,
   ];
@@ -110,51 +251,62 @@ function buildMcpServer() {
     async () => text(game.pgn() || "(no moves yet)")
   );
 
-  // In spectator mode this tool is not offered at all, and the handler refuses
-  // anyway in case a client cached an older tool list.
-  if (mode === "player") {
+  // Claude can move only in Player and Clash modes. Spectator mode stays read-only.
+  if (mode === "player" || mode === "clash") {
     server.tool(
       "make_move",
-      "Play Black's move. Pass one move in SAN exactly as it appears in legal_moves. Illegal moves are rejected and the board does not change.",
-      { move: z.string().describe("Move in SAN, e.g. e5, Nf6, O-O, exd5, e8=Q") },
+      "Play Claude's move as Black. Use SAN exactly as listed in legal_moves, or UCI coordinates such as e7e5. The server validates every move against chess.js legal moves.",
+      { move: z.string().describe("A legal SAN move such as Nf6, O-O, or a UCI move such as e7e5") },
       async ({ move }) => {
-        if (mode !== "player") {
-          return text("Spectator mode: you cannot move pieces.", true);
+        if (mode !== "player" && mode !== "clash") {
+          return text("Claude is spectating in this mode and cannot move pieces.", true);
+        }
+        if (engineThinking) {
+          return text("Stockfish is still calculating. Refresh the board and try again.", true);
         }
         if (game.isGameOver()) {
           return text(`The game is over: ${status()}.`, true);
         }
         if (game.turn() !== CLAUDE_COLOR) {
-          return text("It is White's turn. Wait for the human to move, then call get_board.", true);
+          return text(`It is ${sideName(game.turn())}'s turn. Refresh get_board before moving.`, true);
         }
 
-        try {
-          const m = game.move(move.trim());
-          strikes = 0;
-          record(m);
-          return text(`Played ${m.san}.\n\n${describeBoard()}`);
-        } catch {
-          strikes += 1;
-          if (strikes >= MAX_STRIKES) {
-            const options = game.moves();
-            const pick = options[Math.floor(Math.random() * options.length)];
-            const m = game.move(pick);
-            strikes = 0;
-            record(m);
-            return text(
-              `"${move}" was illegal (strike ${MAX_STRIKES} of ${MAX_STRIKES}). The server played ${m.san} for you.\n\n${describeBoard()}`
-            );
-          }
+        const candidate = findLegalMove(move);
+        if (!candidate) {
           return text(
-            `Illegal move: "${move}". The board did not change. Strike ${strikes} of ${MAX_STRIKES}. Legal moves: ${game.moves().join(", ")}`,
+            `Illegal or unrecognized move: "${move}". The board did not change. Legal moves: ${game.moves().join(", ")}`,
             true
           );
         }
+
+        let played;
+        try {
+          played = applyLegalMove(candidate);
+          record(played);
+        } catch {
+          return text("The server rejected that move. The board did not change; call legal_moves and try again.", true);
+        }
+
+        let engineReply = null;
+        if (mode === "clash" && stockfishColorForMode() === game.turn()) {
+          try {
+            engineReply = await playStockfishTurn();
+          } catch (error) {
+            console.error("Stockfish reply failed:", error);
+            return text(
+              `Claude played ${played.san}, but Stockfish could not reply: ${error.message}. The accepted Claude move remains on the board.`,
+              true
+            );
+          }
+        }
+
+        const replyText = engineReply ? ` Stockfish replied with ${engineReply.san}.` : "";
+        return text(`Claude played ${played.san}.${replyText}\n\n${describeBoard()}`);
       }
     );
   }
 
-  return server;
+  return server;  return server;
 }
 
 // ---------------------------------------------------------------------------
@@ -202,34 +354,90 @@ app.delete("/mcp", methodNotAllowed);
 // --- REST API for the board page ---
 app.get("/api/state", (_req, res) => res.json(snapshot()));
 
-app.post("/api/move", (req, res) => {
+app.post("/api/move", async (req, res) => {
   const { from, to, promotion } = req.body || {};
+  if (engineThinking) return res.status(409).json({ error: "Stockfish is thinking", ...snapshot() });
   if (game.isGameOver()) return res.status(400).json({ error: "Game is over", ...snapshot() });
-  if (mode === "player" && game.turn() !== "w") {
-    return res.status(400).json({ error: "It is Claude's turn", ...snapshot() });
+  if (mode === "clash") {
+    return res.status(403).json({ error: "Both sides are AI-controlled in Claude vs Stockfish Clash.", ...snapshot() });
   }
+  if (mode !== "player" && mode !== "spectator") {
+    return res.status(403).json({ error: "Human moves are disabled in this mode.", ...snapshot() });
+  }
+  if (game.turn() !== "w") {
+    const owner = mode === "spectator" ? "Stockfish" : "Claude";
+    return res.status(400).json({ error: `It is ${owner}'s turn.`, ...snapshot() });
+  }
+  if (typeof from !== "string" || typeof to !== "string") {
+    return res.status(400).json({ error: "from and to must be algebraic square names.", ...snapshot() });
+  }
+  if (promotion !== undefined && !["q", "r", "b", "n"].includes(promotion)) {
+    return res.status(400).json({ error: "promotion must be q, r, b, or n.", ...snapshot() });
+  }
+
+  const candidate = game.moves({ verbose: true }).find((move) =>
+    move.from === from &&
+    move.to === to &&
+    (move.promotion || "") === (promotion || "")
+  );
+  if (!candidate) {
+    return res.status(400).json({ error: "Illegal move. The server position was not changed.", ...snapshot() });
+  }
+
   try {
-    const m = game.move({ from, to, promotion: promotion || "q" });
-    strikes = 0;
-    record(m);
-    res.json(snapshot());
+    const played = applyLegalMove(candidate);
+    record(played);
   } catch {
-    res.status(400).json({ error: "Illegal move", ...snapshot() });
+    return res.status(400).json({ error: "Illegal move. The server position was not changed.", ...snapshot() });
   }
+
+  if (mode === "spectator") {
+    try {
+      await playStockfishTurn();
+    } catch (error) {
+      console.error("Stockfish opponent failed:", error);
+      return res.status(503).json({
+        error: "Your move was accepted, but Stockfish could not reply. Try switching modes or starting a new game.",
+        ...snapshot(),
+      });
+    }
+  }
+
+  return res.json(snapshot());
 });
 
-app.post("/api/new", (_req, res) => {
+app.post("/api/new", async (_req, res) => {
+  if (engineThinking) return res.status(409).json({ error: "Stockfish is thinking", ...snapshot() });
   newGame();
-  res.json(snapshot());
-});
-
-app.post("/api/mode", (req, res) => {
-  const next = req.body?.mode;
-  if (next !== "player" && next !== "spectator") {
-    return res.status(400).json({ error: "mode must be 'player' or 'spectator'" });
+  if (mode === "clash") {
+    try {
+      await playStockfishTurn();
+    } catch (error) {
+      console.error("Stockfish opening move failed:", error);
+      return res.status(503).json({ error: "Stockfish could not make its opening move.", ...snapshot() });
+    }
   }
-  mode = next;
-  res.json(snapshot());
+  return res.json(snapshot());
 });
 
+app.post("/api/mode", async (req, res) => {
+  if (engineThinking) return res.status(409).json({ error: "Stockfish is thinking", ...snapshot() });
+  const next = req.body?.mode;
+  if (next !== "player" && next !== "spectator" && next !== "clash") {
+    return res.status(400).json({ error: "mode must be 'player', 'spectator', or 'clash'." });
+  }
+
+  mode = next;
+  if (stockfishColorForMode() === game.turn() && !game.isGameOver()) {
+    try {
+      await playStockfishTurn();
+    } catch (error) {
+      console.error("Stockfish mode-change move failed:", error);
+      return res.status(503).json({ error: "Mode changed, but Stockfish could not move.", ...snapshot() });
+    }
+  }
+  return res.json(snapshot());
+});
+
+app.listen(PORT, () => console.log(`Chess server listening on port ${PORT}`));
 app.listen(PORT, () => console.log(`Chess server listening on port ${PORT}`));
