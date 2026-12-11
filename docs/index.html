@@ -124,6 +124,9 @@
   #moves li:last-child { border-bottom: 0; }
   #moves .n { color: var(--muted); }
   .empty { color: var(--muted); font-size: .9rem; margin: 0; }
+  .roast-link { margin: -4px 0 14px; font-size: .9rem; }
+  .roast-link a { color: #d9a441; text-decoration: none; }
+  .roast-link a:hover { text-decoration: underline; }
   @media (prefers-reduced-motion: no-preference) {
     .sq.last::before { transition: opacity .2s; }
   }
@@ -133,6 +136,7 @@
 <div class="layout">
   <div class="board-wrap">
     <h1>Chess with Claude</h1>
+    <p class="roast-link"><a href="roast-room.html">Open ChatGPT's Roast Room →</a></p>
     <div class="board" id="board" role="grid" aria-label="Chess board"></div>
   </div>
 
