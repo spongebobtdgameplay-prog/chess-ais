@@ -12,7 +12,7 @@ One repo, two parts:
 - Root directory: leave empty (`server.js` is in the repo root).
 - Check it works: open https://chess-ais.onrender.com/health and confirm it returns `{"ok":true}`.
 
-The server uses Stockfish.js's lite single-threaded engine for automatic moves. Every Stockfish UCI move is checked against the current `chess.js` legal-move list before it can be applied.
+The server starts Stockfish.js's lite single-threaded UCI engine as a child process inside the hosted Node.js service (not in the visitor's browser or on the visitor's computer). Every UCI move is checked against the current `chess.js` legal-move list before it can be applied. Starting a new game or switching modes cancels any search already in progress.
 
 ## 2. Board page on GitHub Pages
 
