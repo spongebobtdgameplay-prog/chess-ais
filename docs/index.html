@@ -143,10 +143,11 @@
     </div>
 
     <div class="card">
-      <label for="mode">Claude's role</label>
+      <label for="mode">Game mode</label>
       <select id="mode">
-        <option value="player">Player: Claude plays Black</option>
-        <option value="spectator">Spectator: Claude only watches</option>
+        <option value="player">You vs Claude</option>
+        <option value="spectator">You vs Stockfish (Claude spectates)</option>
+        <option value="clash">Claude vs Stockfish Clash</option>
       </select>
       <button class="act" id="newgame">New game</button>
     </div>
@@ -181,26 +182,21 @@ let selected = null;
 let busy = false;
 let lastKey = "";
 
-function parseFen(fen) {
-  const grid = {};
-  const rows = fen.split(" ")[0].split("/");
-  rows.forEach((row, i) => {
-    let f = 0;
-    for (const ch of row) {
-      if (/\d/.test(ch)) { f += Number(ch); continue; }
-      const color = ch === ch.toUpperCase() ? "w" : "b";
-      grid[FILES[f] + (8 - i)] = { type: ch.toLowerCase(), color };
-      f++;
-    }
-  });
-  return grid;
+function pieceAt(square) {
+  if (!state || !Array.isArray(state.board) || state.board.length !== 8) return null;
+  const file = FILES.indexOf(square[0]);
+  const rank = Number(square[1]);
+  if (file < 0 || rank < 1 || rank > 8) return null;
+  const row = state.board[8 - rank];
+  return Array.isArray(row) ? row[file] || null : null;
 }
 
 function humanColors() {
-  if (!state) return [];
-  if (state.gameOver) return [];
-  if (state.mode === "player") return state.turn === "w" ? ["w"] : [];
-  return [state.turn];
+  if (!state || state.gameOver) return [];
+  if (state.mode === "player" || state.mode === "spectator") {
+    return state.turn === "w" ? ["w"] : [];
+  }
+  return [];
 }
 
 function targetsFrom(sq) {
@@ -210,13 +206,23 @@ function targetsFrom(sq) {
 
 function render() {
   if (!state) return;
-  const grid = parseFen(state.fen);
+  if (!Array.isArray(state.board) || state.board.length !== 8 ||
+      state.board.some((row) => !Array.isArray(row) || row.length !== 8)) {
+    el.status.textContent = "Waiting for the server's verified board…";
+    return;
+  }
+  const board = state.board;
   const canMove = humanColors();
   const targets = selected ? targetsFrom(selected) : [];
   let kingSq = null;
   if (state.check) {
-    for (const [sq, p] of Object.entries(grid)) {
-      if (p.type === "k" && p.color === state.turn) kingSq = sq;
+    for (let row = 0; row < 8; row++) {
+      for (let col = 0; col < 8; col++) {
+        const p = board[row][col];
+        if (p && p.type === "k" && p.color === state.turn) {
+          kingSq = FILES[col] + (8 - row);
+        }
+      }
     }
   }
 
@@ -224,7 +230,7 @@ function render() {
   for (let r = 8; r >= 1; r--) {
     for (let f = 0; f < 8; f++) {
       const sq = FILES[f] + r;
-      const piece = grid[sq];
+      const piece = board[8 - r][f];
       const dark = (f + r) % 2 === 1; // a1 is dark
       const b = document.createElement("button");
       b.type = "button";
@@ -265,17 +271,30 @@ function render() {
   } else if (state.mode === "player") {
     if (state.turn === "w") {
       el.status.textContent = state.check ? "Your move. You are in check." : "Your move.";
-      el.sub.textContent = "You play White. Click a piece, then a highlighted square.";
+      el.sub.textContent = "You play White. Claude plays Black; ask Claude “your move” when it is Black's turn.";
     } else {
       el.status.textContent = "Claude's turn.";
-      el.sub.textContent = "Tell Claude \u201Cyour move\u201D in the chat. This board updates by itself once Claude plays.";
+      el.sub.textContent = "Tell Claude “your move” in the chat. The server validates Claude's move before updating the board.";
+    }
+  } else if (state.mode === "spectator") {
+    if (state.turn === "w") {
+      el.status.textContent = state.check ? "Your move. You are in check." : "Your move.";
+      el.sub.textContent = "You play White. Stockfish plays Black. Claude spectates and cannot move either side.";
+    } else {
+      el.status.textContent = state.engineThinking ? "Stockfish is thinking…" : "Stockfish's turn.";
+      el.sub.textContent = "Stockfish controls Black automatically. Claude is spectating.";
     }
   } else {
-    el.status.textContent = (state.turn === "w" ? "White" : "Black") + " to move" + (state.check ? " (in check)." : ".");
-    el.sub.textContent = "Spectator mode: ask Claude about the position in the chat. Claude cannot move pieces.";
+    if (state.turn === "w") {
+      el.status.textContent = state.engineThinking ? "Stockfish is thinking…" : "Stockfish's turn.";
+      el.sub.textContent = "Stockfish plays White. Claude plays Black. You are watching the AI clash.";
+    } else {
+      el.status.textContent = "Claude's turn.";
+      el.sub.textContent = "Claude plays Black. Ask Claude “your move” in the connected chat.";
+    }
   }
 
-  el.mode.value = state.mode;
+  el.mode.value = state.mode;  el.mode.value = state.mode;
 
   // move list
   const h = state.history;
@@ -302,14 +321,13 @@ async function api(path, opts) {
 
 function setState(next) {
   state = next;
-  lastKey = next.fen + "|" + next.mode;
+  lastKey = next.fen + "|" + next.mode + "|" + Boolean(next.engineThinking);
   render();
 }
 
 async function onSquare(sq) {
   if (!state || busy) return;
-  const grid = parseFen(state.fen);
-  const piece = grid[sq];
+  const piece = pieceAt(sq);
   const canMove = humanColors();
 
   if (selected && targetsFrom(selected).includes(sq)) {
@@ -348,7 +366,7 @@ async function poll() {
   if (busy) return;
   try {
     const { data } = await api("/api/state");
-    const key = data.fen + "|" + data.mode;
+    const key = data.fen + "|" + data.mode + "|" + Boolean(data.engineThinking);
     if (key !== lastKey || !state) {
       if (selected && data.fen !== (state && state.fen)) selected = null;
       setState(data);
